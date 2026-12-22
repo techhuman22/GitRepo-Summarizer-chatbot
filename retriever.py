@@ -10,6 +10,7 @@ Think of it like this:
 """
 
 import os
+import shutil
 
 from langchain_huggingface import HuggingFaceEmbeddings  # Free, local embeddings
 from langchain_community.vectorstores import FAISS        # Fast vector search
@@ -84,6 +85,9 @@ def get_retriever(vector_store: FAISS, k: int = 8):
     chunks from the vector store. These chunks are then sent to the LLM
     to generate an answer.
 
+    We use MMR (Maximal Marginal Relevance): it picks chunks that are relevant
+    AND different from each other, so one big file can't fill every slot.
+
     Args:
         vector_store: The FAISS vector store to search in.
         k:            Number of chunks to retrieve (default 8).
@@ -92,51 +96,66 @@ def get_retriever(vector_store: FAISS, k: int = 8):
         A LangChain retriever instance.
     """
     retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": k},
+        search_type="mmr",
+        search_kwargs={"k": k, "fetch_k": max(k * 4, 20)},
     )
     print(f"🔍 Retriever ready (will fetch top {k} chunks per query)")
     return retriever
 
 
 # ─── Caching ───────────────────────────────────────────────────────────────────
+#
+# Layout: _vector_cache/<owner>__<repo>/<commit-sha>/
+# Keying by commit means a new push to the repo builds a fresh index instead
+# of silently answering from old code.
 
-def save_vector_store(vector_store: FAISS, repo_name: str):
+def _cache_path(repo_key: str, commit_sha: str) -> str:
+    return os.path.join(VECTOR_STORE_CACHE_DIR, repo_key, commit_sha[:12])
+
+
+def save_vector_store(vector_store: FAISS, repo_key: str, commit_sha: str):
     """
-    Save a vector store to disk for later reuse.
-
-    This avoids re-computing embeddings when analyzing the same repo again.
+    Save a vector store to disk for later reuse, removing older commits' indexes.
 
     Args:
         vector_store: The FAISS vector store to save.
-        repo_name:    Name of the repo (used as folder name).
+        repo_key:     "owner__repo" (from utils.get_repo_key).
+        commit_sha:   The commit the index was built from.
     """
-    save_path = os.path.join(VECTOR_STORE_CACHE_DIR, repo_name)
+    save_path = _cache_path(repo_key, commit_sha)
     os.makedirs(save_path, exist_ok=True)
     vector_store.save_local(save_path)
+
+    # Old commits' indexes will never be used again.
+    repo_dir = os.path.dirname(save_path)
+    for entry in os.listdir(repo_dir):
+        old = os.path.join(repo_dir, entry)
+        if old != save_path and os.path.isdir(old):
+            shutil.rmtree(old, ignore_errors=True)
     print(f"💾 Vector store saved to: {save_path}")
 
 
-def load_vector_store(repo_name: str, embeddings=None):
+def load_vector_store(repo_key: str, commit_sha: str, embeddings=None):
     """
-    Load a previously saved vector store from disk.
+    Load the saved vector store for this exact commit, if there is one.
 
     Args:
-        repo_name:  Name of the repo to load.
+        repo_key:   "owner__repo".
+        commit_sha: The commit the local clone is at.
         embeddings: Optional pre-loaded embedding model.
 
     Returns:
-        A FAISS vector store, or None if no cache exists.
+        A FAISS vector store, or None if no cache exists for this commit.
     """
-    load_path = os.path.join(VECTOR_STORE_CACHE_DIR, repo_name)
-
-    if not os.path.exists(load_path):
+    load_path = _cache_path(repo_key, commit_sha)
+    if commit_sha == "unknown" or not os.path.exists(os.path.join(load_path, "index.faiss")):
         return None
 
     if embeddings is None:
         embeddings = get_embeddings()
 
     print(f"📂 Loading cached vector store from: {load_path}")
+    # Safe here: we only ever load index files this app wrote itself.
     vector_store = FAISS.load_local(load_path, embeddings, allow_dangerous_deserialization=True)
     print("✅ Vector store loaded from cache")
     return vector_store

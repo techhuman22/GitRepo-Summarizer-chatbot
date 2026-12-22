@@ -10,3 +10,5 @@ venv/
 # Caches
 _repos_cache/
 _vector_cache/
+_output/
+.pytest_cache/
